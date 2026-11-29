@@ -37,29 +37,87 @@ WiFiManagerParameter* paramCity = nullptr;
 WiFiManagerParameter* paramLat  = nullptr;
 WiFiManagerParameter* paramLon  = nullptr;
 
+static void applyOledBrightness(bool dim_mode) {
+  const uint8_t contrast = dim_mode ? OLED_CONTRAST_DIM : OLED_CONTRAST_NORMAL;
+  display.ssd1306_command(SSD1306_SETCONTRAST);
+  display.ssd1306_command(contrast);
+  LOG_D("OLED", "Contrast: 0x%02X", unsigned(contrast));
+}
+
 // ==================== 4. NVS 掉电存储模块（清单第 7 项） ====================
-void loadConfig() {
-  // 参数 1 是命名空间（类似文件夹名），参数 2 为 true 表示只读模式
-  prefs.begin(NVS_NAMESPACE, true);
-  snprintf(g_cfg.city, sizeof(g_cfg.city), "%s", prefs.getString(NVS_KEY_CITY, DEFAULT_CITY).c_str());
-  snprintf(g_cfg.lat, sizeof(g_cfg.lat), "%s", prefs.getString(NVS_KEY_LAT, DEFAULT_LAT).c_str());
-  snprintf(g_cfg.lon, sizeof(g_cfg.lon), "%s", prefs.getString(NVS_KEY_LON, DEFAULT_LON).c_str());
+static void loadNonemptyString(const char *key, char *value, size_t capacity) {
+  if (prefs.isKey(key)) {
+    const String stored = prefs.getString(key);
+    if (stored.length() > 0) {
+      snprintf(value, capacity, "%s", stored.c_str());
+    }
+  }
+}
+
+static err_code_t loadConfig() {
+  if (!prefs.begin(NVS_NAMESPACE, true)) {
+    LOG_W("NVS", "只读打开命名空间失败，使用默认配置 (%s)", err_code_to_str(ERR_NVS_OPEN));
+    return ERR_NVS_OPEN;
+  }
+
+  loadNonemptyString(NVS_KEY_CITY, g_cfg.city, sizeof(g_cfg.city));
+  loadNonemptyString(NVS_KEY_LAT, g_cfg.lat, sizeof(g_cfg.lat));
+  loadNonemptyString(NVS_KEY_LON, g_cfg.lon, sizeof(g_cfg.lon));
+  const bool has_dim = prefs.isKey(NVS_KEY_DIM);
   g_cfg.is_dim_mode = prefs.getBool(NVS_KEY_DIM, DEFAULT_DIM_MODE);
   prefs.end();
 
-  LOG_I("NVS", "已加载配置 -> 城市:%s (%s,%s) | 低亮模式:%s",
-        g_cfg.city, g_cfg.lat, g_cfg.lon, g_cfg.is_dim_mode ? "开" : "关");
+  LOG_I("NVS", "已加载配置 -> 城市:%s (%s,%s) | 低亮模式:%s | dim键存在:%s",
+        g_cfg.city, g_cfg.lat, g_cfg.lon, g_cfg.is_dim_mode ? "开" : "关", has_dim ? "是" : "否");
+  return ERR_OK;
 }
 
-void saveConfig() {
-  // 参数 2 为 false 表示读写模式；仅在配置真正变化时调用，保护闪存寿命
-  prefs.begin(NVS_NAMESPACE, false);
-  prefs.putString(NVS_KEY_CITY, g_cfg.city);
-  prefs.putString(NVS_KEY_LAT, g_cfg.lat);
-  prefs.putString(NVS_KEY_LON, g_cfg.lon);
-  prefs.putBool(NVS_KEY_DIM, g_cfg.is_dim_mode);
+template <size_t N>
+static bool storedStringMatches(const char *key, const char (&expected)[N]) {
+  char stored[N];
+  return prefs.getString(key, stored, sizeof(stored)) > 0 && strcmp(stored, expected) == 0;
+}
+
+static err_code_t saveConfig() {
+  if (!prefs.begin(NVS_NAMESPACE, false)) {
+    LOG_E("NVS", "打开读写命名空间失败 (%s)", err_code_to_str(ERR_NVS_OPEN));
+    return ERR_NVS_OPEN;
+  }
+
+  const size_t w_city = prefs.putString(NVS_KEY_CITY, g_cfg.city);
+  const size_t w_lat = prefs.putString(NVS_KEY_LAT, g_cfg.lat);
+  const size_t w_lon = prefs.putString(NVS_KEY_LON, g_cfg.lon);
+  const size_t w_dim = prefs.putBool(NVS_KEY_DIM, g_cfg.is_dim_mode);
   prefs.end();
-  LOG_I("NVS", "配置已写入闪存");
+
+  if (w_city == 0 || w_lat == 0 || w_lon == 0 || w_dim == 0) {
+    LOG_E("NVS", "写入失败 (%s) city=%u lat=%u lon=%u dim=%u",
+          err_code_to_str(ERR_NVS_IO), unsigned(w_city), unsigned(w_lat), unsigned(w_lon), unsigned(w_dim));
+    return ERR_NVS_IO;
+  }
+
+  if (!prefs.begin(NVS_NAMESPACE, true)) {
+    LOG_E("NVS", "回读校验失败 (%s)：只读重开失败，目标dim=%d 实际dim=未知",
+          err_code_to_str(ERR_NVS_IO), int(g_cfg.is_dim_mode));
+    return ERR_NVS_IO;
+  }
+
+  // 反向默认值确保缺失、类型错误或读取失败都无法通过校验。
+  const bool stored_dim = prefs.getBool(NVS_KEY_DIM, !g_cfg.is_dim_mode);
+  const bool city_ok = storedStringMatches(NVS_KEY_CITY, g_cfg.city);
+  const bool lat_ok = storedStringMatches(NVS_KEY_LAT, g_cfg.lat);
+  const bool lon_ok = storedStringMatches(NVS_KEY_LON, g_cfg.lon);
+  prefs.end();
+
+  if (stored_dim != g_cfg.is_dim_mode || !city_ok || !lat_ok || !lon_ok) {
+    LOG_E("NVS", "回读校验失败 (%s) 目标dim=%d 实际dim=%d（读失败时为反向默认值） city匹配=%d lat匹配=%d lon匹配=%d",
+          err_code_to_str(ERR_NVS_IO), int(g_cfg.is_dim_mode), int(stored_dim), int(city_ok), int(lat_ok), int(lon_ok));
+    return ERR_NVS_IO;
+  }
+
+  LOG_I("NVS", "配置已写入闪存并校验通过 -> 城市:%s (%s,%s) | 低亮模式:%s",
+        g_cfg.city, g_cfg.lat, g_cfg.lon, g_cfg.is_dim_mode ? "开" : "关");
+  return ERR_OK;
 }
 
 // WiFiManager 保存参数时的回调函数（只置标志位，不在回调里做耗时操作）
@@ -246,8 +304,12 @@ void handleBootButton(uint32_t now) {
     const uint32_t duration = (uint32_t)(now - g_state.btn_press_start_ms);
     if (duration >= BTN_DEBOUNCE_MS && duration < BTN_LONG_RESET_MS) {
       g_cfg.is_dim_mode = !g_cfg.is_dim_mode;
-      display.dim(g_cfg.is_dim_mode);  // 硬件级降低 OLED 对比度，省电防烧屏
-      saveConfig();            // 立刻存入 NVS，断电重启依然生效
+      applyOledBrightness(g_cfg.is_dim_mode);
+      const err_code_t nvs_err = saveConfig();
+      if (nvs_err != ERR_OK) {
+        LOG_E("BTN", "屏幕亮度已切换，但保存失败 (%s)；本次亮度仅确认在当前会话生效",
+              err_code_to_str(nvs_err));
+      }
       LOG_I("BTN", "短按切换屏幕亮度 -> %s", g_cfg.is_dim_mode ? "夜间低亮" : "正常高亮");
     }
     g_state.is_btn_pressed = false;
@@ -266,7 +328,7 @@ void setup() {
   Wire.begin(PIN_I2C0_SDA, PIN_I2C0_SCL);
 
   // 1. 先从 NVS 恢复上次关机前的配置
-  loadConfig();
+  (void)loadConfig();
 
   // 2. 初始化 OLED 并立即应用上次保存的亮度状态
   const uint8_t oledAddr = i2cExists(OLED_I2C_ADDR_PRIMARY) ? OLED_I2C_ADDR_PRIMARY : OLED_I2C_ADDR_FALLBACK;
@@ -275,7 +337,7 @@ void setup() {
     LOG_E("OLED", "初始化失败 (%s)", err_code_to_str(ERR_OLED_INIT));
     while (true) delay(OLED_INIT_RETRY_DELAY_MS);
   }
-  display.dim(g_cfg.is_dim_mode);
+  applyOledBrightness(g_cfg.is_dim_mode);
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
@@ -324,7 +386,10 @@ void loop() {
     if (newCity && *newCity) snprintf(g_cfg.city, sizeof(g_cfg.city), "%s", newCity);
     if (newLat && *newLat) snprintf(g_cfg.lat, sizeof(g_cfg.lat), "%s", newLat);
     if (newLon && *newLon) snprintf(g_cfg.lon, sizeof(g_cfg.lon), "%s", newLon);
-    saveConfig();
+    const err_code_t nvs_err = saveConfig();
+    if (nvs_err != ERR_OK) {
+      LOG_E("NET", "配网参数保存失败 (%s)", err_code_to_str(nvs_err));
+    }
     g_state.first_fetch_done = false;
     g_state.last_weather_ms = now;
   }

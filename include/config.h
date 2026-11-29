@@ -1,7 +1,7 @@
 #pragma once
 
 // ===== 固件元信息与日志开关 =====
-#define APP_FW_VERSION              "0.8.1-step9.1"
+#define APP_FW_VERSION              "0.8.2-step9.1.1"
 #define APP_LOG_LEVEL               3  // 0:NONE 1:ERROR 2:WARN 3:INFO 4:DEBUG
 #define SERIAL_BAUD_RATE            115200
 #define STARTUP_DELAY_MS            800UL
@@ -17,6 +17,8 @@
 #define OLED_I2C_ADDR_PRIMARY       0x3C
 #define OLED_I2C_ADDR_FALLBACK      0x3D
 #define OLED_RST_PIN                -1
+#define OLED_CONTRAST_NORMAL        0xCF
+#define OLED_CONTRAST_DIM           0x18
 #define OLED_INIT_RETRY_DELAY_MS    1000UL
 
 // ===== 温湿度传感器地址 =====
