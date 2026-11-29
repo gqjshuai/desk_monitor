@@ -34,7 +34,6 @@ typedef struct {
     bool was_wifi_connected;
     bool weather_ok;
     bool first_fetch_done;
-    bool should_save_params;
 
     bool is_btn_pressed;
     uint32_t btn_hold_ms;
@@ -68,7 +67,6 @@ static inline void app_state_init(app_state_t *state) {
     state->was_wifi_connected = false;
     state->weather_ok = false;
     state->first_fetch_done = false;
-    state->should_save_params = false;
 
     state->is_btn_pressed = false;
     state->btn_hold_ms = 0;
