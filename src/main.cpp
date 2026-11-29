@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>  // 【掌握】HTTPS 加密网络请求客户端
 #include <HTTPClient.h>        // 【熟练运用】发起 HTTP/HTTPS GET 请求的客户端
@@ -7,15 +6,15 @@
 #include <Preferences.h>       // 【熟练运用】ESP32 官方 NVS 键值存储库（掉电不丢数据）
 #include <ArduinoJson.h>       // 【熟练运用】解析网络 API 返回的 JSON 数据
 #include <time.h>              // 【掌握】内置时间库，配合 NTP 服务器自动校准网络时间
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
-#include <Adafruit_SHT31.h>
-#include <Adafruit_AHTX0.h>
 
 #include "config.h"
 #include "err_codes.h"
 #include "logger.h"
 #include "app_state.h"
+#include "drivers/button_driver.h"
+#include "drivers/env_sensor.h"
+#include "drivers/i2c_bus.h"
+#include "drivers/oled_driver.h"
 
 static app_config_t g_cfg;
 static app_state_t g_state;
@@ -26,9 +25,6 @@ static_assert(CFG_COORD_BUF_LEN > PORTAL_LAT_MAX_LEN &&
 static_assert(WEATHER_URL_BUF_LEN >= sizeof(WEATHER_API_URL_FMT) + 2 * (CFG_COORD_BUF_LEN - 1) - 4,
               "Weather URL buffer too small");
 
-Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, OLED_RST_PIN);
-Adafruit_SHT31 sht31(&Wire);
-Adafruit_AHTX0 aht;
 WiFiManager wm;
 Preferences prefs;
 
@@ -36,13 +32,6 @@ Preferences prefs;
 WiFiManagerParameter* paramCity = nullptr;
 WiFiManagerParameter* paramLat  = nullptr;
 WiFiManagerParameter* paramLon  = nullptr;
-
-static void applyOledBrightness(bool dim_mode) {
-  const uint8_t contrast = dim_mode ? OLED_CONTRAST_DIM : OLED_CONTRAST_NORMAL;
-  display.ssd1306_command(SSD1306_SETCONTRAST);
-  display.ssd1306_command(contrast);
-  LOG_D("OLED", "Contrast: 0x%02X", unsigned(contrast));
-}
 
 // ==================== 4. NVS 掉电存储模块（清单第 7 项） ====================
 static void loadNonemptyString(const char *key, char *value, size_t capacity) {
@@ -125,24 +114,7 @@ void onSaveParamsCallback() {
   g_state.should_save_params = true;
 }
 
-// ==================== 5. 硬件采集与天气码翻译 ====================
-bool i2cExists(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  return (Wire.endTransmission() == 0);
-}
-
-void readSensor() {
-  if (g_state.active_sensor == SENSOR_SHT3X) {
-    g_state.indoor_temp = sht31.readTemperature();
-    g_state.indoor_humi = sht31.readHumidity();
-  } else if (g_state.active_sensor == SENSOR_AHTX0) {
-    sensors_event_t hEvent, tEvent;
-    aht.getEvent(&hEvent, &tEvent);
-    g_state.indoor_temp = tEvent.temperature;
-    g_state.indoor_humi = hEvent.relative_humidity;
-  }
-}
-
+// ==================== 5. 天气码翻译 ====================
 // 【了解】将 Open-Meteo 返回的国际 WMO 天气数字码翻译为简短英文
 const char *weatherCodeToText(int code) {
   if (code == 0) return "Clear";
@@ -223,96 +195,95 @@ bool fetchWeather() {
 }
 
 // ==================== 7. 屏幕布局渲染（128x64 四层信息流） ====================
-void updateDisplay(uint32_t now) {
+namespace {
+constexpr int16_t kLeftX = 0;
+constexpr int16_t kTopY = 0;
+constexpr int16_t kTopDividerY = 10;
+constexpr int16_t kIndoorLabelY = 13;
+constexpr int16_t kIndoorValueY = 23;
+constexpr int16_t kIndoorErrorY = 26;
+constexpr int16_t kIndoorDividerY = 42;
+constexpr int16_t kOutdoorY = 46;
+constexpr int16_t kNetworkY = 56;
+constexpr int16_t kResetMessageY = 22;
+constexpr uint8_t kRegularTextSize = 1;
+constexpr uint8_t kLargeTextSize = 2;
+}
+
+void updateDisplay() {
   char line[OLED_LINE_BUF_LEN];
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
+  oled_driver_clear();
 
   // 第 1 层（顶部状态栏）：长按倒计时 > 时间 + 城市
-  if (g_state.is_btn_pressed && ((uint32_t)(now - g_state.btn_press_start_ms) >= BTN_HOLD_HINT_MS)) {
+  if (g_state.is_btn_pressed && g_state.btn_hold_ms >= BTN_HOLD_HINT_MS) {
     int remain = int(BTN_LONG_RESET_MS / MS_PER_SECOND) -
-                 int((uint32_t)(now - g_state.btn_press_start_ms) / MS_PER_SECOND);
+                 int(g_state.btn_hold_ms / MS_PER_SECOND);
     if (remain < 1) remain = 1;
     snprintf(line, sizeof(line), "Reset WiFi in %ds...", remain);
   } else {
     snprintf(line, sizeof(line), "%-9s %*.*s", g_state.time_str,
              OLED_CITY_DISPLAY_LEN, OLED_CITY_DISPLAY_LEN, g_cfg.city);
   }
-  display.print(line);
-  display.drawLine(0, 10, 127, 10, SSD1306_WHITE);
+  oled_driver_draw_text(kLeftX, kTopY, kRegularTextSize, line);
+  oled_driver_draw_hline(kLeftX, kTopDividerY, OLED_WIDTH);
 
   // 第 2 层（室内实测温湿度）：大字体突出显示
-  display.setCursor(0, 13);
-  display.print(g_cfg.is_dim_mode ? "INDOOR [DIM]" : "INDOOR");
+  oled_driver_draw_text(kLeftX, kIndoorLabelY, kRegularTextSize,
+                        g_cfg.is_dim_mode ? "INDOOR [DIM]" : "INDOOR");
 
   if (!isnan(g_state.indoor_temp) && !isnan(g_state.indoor_humi)) {
-    display.setTextSize(2);
-    display.setCursor(0, 23);
     snprintf(line, sizeof(line), "%.1fC %.0f%%", g_state.indoor_temp, g_state.indoor_humi);
-    display.print(line);
+    oled_driver_draw_text(kLeftX, kIndoorValueY, kLargeTextSize, line);
   } else {
-    display.setTextSize(1);
-    display.setCursor(0, 26);
-    display.print("Sensor Read Error");
+    oled_driver_draw_text(kLeftX, kIndoorErrorY, kRegularTextSize, "Sensor Read Error");
   }
-  display.drawLine(0, 42, 127, 42, SSD1306_WHITE);
+  oled_driver_draw_hline(kLeftX, kIndoorDividerY, OLED_WIDTH);
 
   // 第 3 层（室外天气 API 数据）
-  display.setTextSize(1);
-  display.setCursor(0, 46);
   if (!isnan(g_state.outdoor_temp)) {
     snprintf(line, sizeof(line), "OUT: %.1fC %s", g_state.outdoor_temp, g_state.outdoor_weather);
-    display.print(line);
+    oled_driver_draw_text(kLeftX, kOutdoorY, kRegularTextSize, line);
   } else {
-    display.print("OUT: Waiting API...");
+    oled_driver_draw_text(kLeftX, kOutdoorY, kRegularTextSize, "OUT: Waiting API...");
   }
 
   // 第 4 层（底部网络状态）
-  display.setCursor(0, 56);
   if (WiFi.status() == WL_CONNECTED) {
-    display.print("IP:");
-    display.print(WiFi.localIP());
+    const IPAddress ip = WiFi.localIP();
+    snprintf(line, sizeof(line), "IP:%u.%u.%u.%u",
+             unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]));
+    oled_driver_draw_text(kLeftX, kNetworkY, kRegularTextSize, line);
   } else {
-    display.print("AP:" PORTAL_AP_NAME);
+    oled_driver_draw_text(kLeftX, kNetworkY, kRegularTextSize, "AP:" PORTAL_AP_NAME);
   }
 
-  display.display();
+  oled_driver_flush();
 }
 
 // ==================== 8. BOOT 键双功能：短按调亮度 / 长按重置配网 ====================
 void handleBootButton(uint32_t now) {
-  if (digitalRead(PIN_BTN_BOOT) == LOW) {
-    if (!g_state.is_btn_pressed) {
-      g_state.is_btn_pressed  = true;
-      g_state.btn_press_start_ms = now;
-    } else if ((uint32_t)(now - g_state.btn_press_start_ms) >= BTN_LONG_RESET_MS) {
-      display.clearDisplay();
-      display.setTextSize(1);
-      display.setCursor(0, 22);
-      display.println("WiFi Cleared!");
-      display.println("Rebooting...");
-      display.display();
+  btn_snapshot_t snap{};
+  const btn_event_t event = button_driver_poll(now, &snap);
+  g_state.is_btn_pressed = snap.is_pressed;
+  g_state.btn_hold_ms = snap.hold_ms;
 
-      wm.resetSettings();
-      delay(RESET_REBOOT_DELAY_MS);
-      ESP.restart();
+  if (event == BTN_EVT_LONG_PRESS) {
+    oled_driver_clear();
+    oled_driver_draw_text(kLeftX, kResetMessageY, kRegularTextSize, "WiFi Cleared!\r\nRebooting...\r\n");
+    oled_driver_flush();
+
+    wm.resetSettings();
+    delay(RESET_REBOOT_DELAY_MS);
+    ESP.restart();
+  } else if (event == BTN_EVT_SHORT_CLICK) {
+    g_cfg.is_dim_mode = !g_cfg.is_dim_mode;
+    oled_driver_set_dim(g_cfg.is_dim_mode);
+    const err_code_t nvs_err = saveConfig();
+    if (nvs_err != ERR_OK) {
+      LOG_E("BTN", "屏幕亮度已切换，但保存失败 (%s)；本次亮度仅确认在当前会话生效",
+            err_code_to_str(nvs_err));
     }
-  } else if (g_state.is_btn_pressed) {
-    // 松手瞬间判断按压时长：介于 50ms 和 3000ms 之间视为有效“短按”
-    const uint32_t duration = (uint32_t)(now - g_state.btn_press_start_ms);
-    if (duration >= BTN_DEBOUNCE_MS && duration < BTN_LONG_RESET_MS) {
-      g_cfg.is_dim_mode = !g_cfg.is_dim_mode;
-      applyOledBrightness(g_cfg.is_dim_mode);
-      const err_code_t nvs_err = saveConfig();
-      if (nvs_err != ERR_OK) {
-        LOG_E("BTN", "屏幕亮度已切换，但保存失败 (%s)；本次亮度仅确认在当前会话生效",
-              err_code_to_str(nvs_err));
-      }
-      LOG_I("BTN", "短按切换屏幕亮度 -> %s", g_cfg.is_dim_mode ? "夜间低亮" : "正常高亮");
-    }
-    g_state.is_btn_pressed = false;
+    LOG_I("BTN", "短按切换屏幕亮度 -> %s", g_cfg.is_dim_mode ? "夜间低亮" : "正常高亮");
   }
 }
 
@@ -324,38 +295,23 @@ void setup() {
   delay(STARTUP_DELAY_MS);
   LOG_I("MAIN", "固件版本: %s", APP_FW_VERSION);
 
-  pinMode(PIN_BTN_BOOT, INPUT_PULLUP);
-  Wire.begin(PIN_I2C0_SDA, PIN_I2C0_SCL);
+  button_driver_init();
+  (void)i2c_bus_init();
 
   // 1. 先从 NVS 恢复上次关机前的配置
   (void)loadConfig();
 
   // 2. 初始化 OLED 并立即应用上次保存的亮度状态
-  const uint8_t oledAddr = i2cExists(OLED_I2C_ADDR_PRIMARY) ? OLED_I2C_ADDR_PRIMARY : OLED_I2C_ADDR_FALLBACK;
-  LOG_I("OLED", "探测后使用 I2C 地址 0x%02X", unsigned(oledAddr));
-  if (!display.begin(SSD1306_SWITCHCAPVCC, oledAddr)) {
-    LOG_E("OLED", "初始化失败 (%s)", err_code_to_str(ERR_OLED_INIT));
+  uint8_t oledAddr = 0;
+  if (oled_driver_init(g_cfg.is_dim_mode, &oledAddr) != ERR_OK) {
     while (true) delay(OLED_INIT_RETRY_DELAY_MS);
   }
-  applyOledBrightness(g_cfg.is_dim_mode);
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println("Booting DeskMonitor...");
-  display.display();
+  oled_driver_draw_text(kLeftX, kTopY, kRegularTextSize, "Booting DeskMonitor...\r\n");
+  oled_driver_flush();
 
   // 3. 初始化温湿度传感器并首采
-  if (i2cExists(SENSOR_SHT3X_ADDR) && sht31.begin(SENSOR_SHT3X_ADDR)) {
-    g_state.active_sensor = SENSOR_SHT3X;
-    LOG_I("SENS", "使用 SHT3X (0x%02X)", unsigned(SENSOR_SHT3X_ADDR));
-  } else if (i2cExists(SENSOR_AHTX0_ADDR) && aht.begin(&Wire)) {
-    g_state.active_sensor = SENSOR_AHTX0;
-    LOG_I("SENS", "使用备用 AHTX0 (0x%02X)", unsigned(SENSOR_AHTX0_ADDR));
-  } else {
-    LOG_W("SENS", "未初始化温湿度传感器 (%s)", err_code_to_str(ERR_SENSOR_INIT));
-  }
-  readSensor();
+  (void)env_sensor_init(&g_state.active_sensor);
+  (void)env_sensor_read(&g_state.indoor_temp, &g_state.indoor_humi);
 
   // 4. 在手机配网页面挂载“城市/纬度/经度”自定义输入框
   paramCity = new WiFiManagerParameter(NVS_KEY_CITY, "City Name (English)", g_cfg.city, PORTAL_CITY_MAX_LEN);
@@ -413,7 +369,7 @@ void loop() {
 
   if ((uint32_t)(now - g_state.last_sensor_ms) >= INTERVAL_SENSOR_MS) {
     g_state.last_sensor_ms = now;
-    readSensor();
+    (void)env_sensor_read(&g_state.indoor_temp, &g_state.indoor_humi);
   }
 
   // 首次联网等 2 秒；拉取成功等 10 分钟；失败则每 15 秒自动重试
@@ -428,6 +384,6 @@ void loop() {
   if ((uint32_t)(now - g_state.last_display_ms) >= INTERVAL_DISPLAY_MS) {
     g_state.last_display_ms = now;
     updateTimeString();
-    updateDisplay(now);
+    updateDisplay();
   }
 }

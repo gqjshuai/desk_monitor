@@ -37,7 +37,7 @@ typedef struct {
     bool should_save_params;
 
     bool is_btn_pressed;
-    uint32_t btn_press_start_ms;
+    uint32_t btn_hold_ms;
 } app_state_t;
 
 static inline void app_config_set_defaults(app_config_t *cfg) {
@@ -71,5 +71,5 @@ static inline void app_state_init(app_state_t *state) {
     state->should_save_params = false;
 
     state->is_btn_pressed = false;
-    state->btn_press_start_ms = 0;
+    state->btn_hold_ms = 0;
 }

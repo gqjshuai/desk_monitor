@@ -1,7 +1,7 @@
 #pragma once
 
 // ===== 固件元信息与日志开关 =====
-#define APP_FW_VERSION              "0.8.2-step9.1.1"
+#define APP_FW_VERSION              "0.8.3-step9.2"
 #define APP_LOG_LEVEL               3  // 0:NONE 1:ERROR 2:WARN 3:INFO 4:DEBUG
 #define SERIAL_BAUD_RATE            115200
 #define STARTUP_DELAY_MS            800UL
